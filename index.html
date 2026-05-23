@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Handpose: Обчислення кутів між пальцями</title>
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/handpose"></script>
+    <style>
+        body { font-family: sans-serif; display: flex; flex-direction: column; align-items: center; background-color: #1e1e1e; color: #fff; margin: 0; padding: 20px; }
+        #container { position: relative; width: 640px; height: 480px; margin-top: 20px; }
+        video, canvas { position: absolute; top: 0; left: 0; width: 640px; height: 480px; border-radius: 8px; box-shadow: 0 4px 15px rgba(0,0,0,0.5); }
+        video, canvas { transform: scaleX(-1); } /* Дзеркальне відображення камери */
+        #info { margin-top: 20px; background: #2d2d2d; padding: 20px; border-radius: 8px; width: 600px; }
+        h1 { font-size: 1.5rem; margin-bottom: 5px; }
+        .angle-data { font-size: 1.2rem; color: #4CAF50; font-family: monospace; }
+    </style>
+</head>
+<body>
+    <h1>Handpose: Кути між пальцями</h1>
+    <p>Обчислення за допомогою скалярного добутку векторів (MCP → TIP)</p>
+    
+    <div id="container">
+        <video id="video" playsinline autoplay></video>
+        <canvas id="canvas"></canvas>
+    </div>
+    
+    <div id="info">
+        <h3>Поточні значення:</h3>
+        <div id="angles-output" class="angle-data">Очікування ініціалізації камери та моделі...</div>
+    </div>
+
+    <script>
+        async function setupCamera() {
+            const video = document.getElementById('video');
+            const stream = await navigator.mediaDevices.getUserMedia({ 'audio': false, 'video': { facingMode: 'user', width: 640, height: 480 } });
+            video.srcObject = stream;
+            return new Promise((resolve) => {
+                video.onloadedmetadata = () => resolve(video);
+            });
+        }
+
+        // ==========================================
+        // БЛОК ВЕКТОРНОЇ МАТЕМАТИКИ
+        // ==========================================
+        function getVector(mcp, tip) {
+            return [tip[0] - mcp[0], tip[1] - mcp[1], tip[2] - mcp[2]];
+        }
+
+        function getMagnitude(v) {
+            return Math.sqrt(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]);
+        }
+
+        function dotProduct(v1, v2) {
+            return v1[0]*v2[0] + v1[1]*v2[1] + v1[2]*v2[2];
+        }
+
+        function calculateAngle(mcp1, tip1, mcp2, tip2) {
+            const v1 = getVector(mcp1, tip1);
+            const v2 = getVector(mcp2, tip2);
+            
+            const mag1 = getMagnitude(v1);
+            const mag2 = getMagnitude(v2);
+            
+            // Запобігання діленню на нуль
+            if (mag1 === 0 || mag2 === 0) return 0; 
+            
+            let cosTheta = dotProduct(v1, v2) / (mag1 * mag2);
+            // Захист від виходу за межі [-1, 1] через похибки заокруглення JS
+            cosTheta = Math.max(-1.0, Math.min(1.0, cosTheta)); 
+            
+            const angleRad = Math.acos(cosTheta);
+            return (angleRad * 180 / Math.PI).toFixed(1); // Переведення в градуси
+        }
+
+        async function main() {
+            const video = await setupCamera();
+            video.play();
+
+            const canvas = document.getElementById('canvas');
+            const ctx = canvas.getContext('2d');
+            canvas.width = video.videoWidth;
+            canvas.height = video.videoHeight;
+
+            const output = document.getElementById('angles-output');
+            output.innerHTML = "Завантаження нейромережі Handpose...<br><small>Це може зайняти кілька секунд</small>";
+
+            const model = await handpose.load();
+            output.innerText = "Готово! Покажіть руку в камеру.";
+
+            // Структура пальців: індекси точок MCP та TIP
+            const fingers = [
+                { name: 'Великий', mcp: 2, tip: 4 },
+                { name: 'Вказівний', mcp: 5, tip: 8 },
+                { name: 'Середній', mcp: 9, tip: 12 },
+                { name: 'Безіменний', mcp: 13, tip: 16 },
+                { name: 'Мізинець', mcp: 17, tip: 20 }
+            ];
+
+            async function renderFrame() {
+                ctx.clearRect(0, 0, canvas.width, canvas.height);
+                const predictions = await model.estimateHands(video);
+
+                if (predictions.length > 0) {
+                    const landmarks = predictions[0].landmarks;
+                    let results = [];
+
+                    // 1. Малюємо опорні точки червоним
+                    for (let i = 0; i < landmarks.length; i++) {
+                        const [x, y] = landmarks[i];
+                        ctx.beginPath();
+                        ctx.arc(x, y, 4, 0, 2 * Math.PI);
+                        ctx.fillStyle = "#ff3b30";
+                        ctx.fill();
+                    }
+
+                    // 2. Будуємо вектори пальців і рахуємо кути
+                    ctx.lineWidth = 3;
+                    ctx.strokeStyle = "#00ff00";
+
+                    for (let i = 0; i < fingers.length; i++) {
+                        const f = fingers[i];
+                        // Малюємо вектор від MCP до TIP
+                        ctx.beginPath();
+                        ctx.moveTo(landmarks[f.mcp][0], landmarks[f.mcp][1]);
+                        ctx.lineTo(landmarks[f.tip][0], landmarks[f.tip][1]);
+                        ctx.stroke();
+
+                        // Обчислюємо кут із наступним пальцем (крім останнього)
+                        if (i < fingers.length - 1) {
+                            const nextF = fingers[i + 1];
+                            const angle = calculateAngle(
+                                landmarks[f.mcp], landmarks[f.tip],
+                                landmarks[nextF.mcp], landmarks[nextF.tip]
+                            );
+                            results.push(`<b>${f.name} - ${nextF.name}:</b> ${angle}°`);
+                        }
+                    }
+                    output.innerHTML = results.join('<br>');
+                } else {
+                    output.innerText = "Руку не розпізнано. Тримайте її в кадрі.";
+                }
+                
+                requestAnimationFrame(renderFrame);
+            }
+            renderFrame();
+        }
+
+        main();
+    </script>
+</body>
+</html>
